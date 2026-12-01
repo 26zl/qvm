@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    # The VM itself needs macOS on Apple Silicon with HVF, which hosted runners do not offer;
+    # `make smoke` covers that part locally.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Install bats and zsh
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats zsh
+      - name: shellcheck
+        run: shellcheck qvm tests/smoke.sh tests/qvm.bats
+      - name: shfmt
+        run: go run mvdan.cc/sh/v3/cmd/shfmt@v3.14.1 -i 2 -ci -d qvm tests/smoke.sh
+      - name: zsh completion syntax
+        run: zsh -n completions/_qvm
+      - name: bats
+        run: bats tests
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

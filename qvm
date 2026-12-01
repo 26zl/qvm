@@ -1,0 +1,602 @@
+#!/bin/bash
+# qvm: quick Debian 13 VMs in QEMU on Apple Silicon, headless over ssh or with a desktop window.
+# shellcheck disable=SC2054 # commas in QEMU arguments are option syntax
+set -euo pipefail
+
+VERSION=0.1.0
+QVM_HOME=${QVM_HOME:-$HOME/vm}
+IMG_URL=https://cloud.debian.org/images/cloud/trixie/latest
+IMG_NAME=debian-13-generic-arm64.qcow2
+KEY=$QVM_HOME/.ssh/id_ed25519
+VM_USER=$(id -un)
+QEMU=""
+FW_DIR=""
+CREATING="" # the VM `qvm new` is creating; deleted again if that is interrupted
+BOOTED=0
+LOCK_HELD=0
+
+die() {
+  printf 'qvm: %s\n' "$*" >&2
+  exit 1
+}
+say() { printf '%s\n' "$*" >&2; }
+
+usage() {
+  cat <<EOF
+qvm: quick Debian 13 VMs in QEMU (HVF) on Apple Silicon
+
+Usage:
+  qvm new NAME [--desktop] [--cpus N] [--mem 4G] [--disk 20G] [--keymap LAYOUT]
+                         create a VM: about half a minute, two minutes with --desktop
+                         (XFCE, Firefox, shared clipboard)
+  qvm cli [--offline] NAME [COMMAND...]
+                         start without a window and connect with ssh
+  qvm gui NAME [--offline] [--no-clipboard]
+                         start with the desktop in a window
+  qvm stop NAME          shut down cleanly
+  qvm rm NAME [--yes]    delete the VM; asks first unless --yes
+  qvm ls                 list the VMs
+  qvm pull               fetch the newest Debian image (existing VMs keep theirs)
+  qvm prune [--yes]      delete Debian images that no VM uses any more
+  qvm --version          print the version
+
+--offline starts the VM without any network; only ssh from the Mac reaches it.
+VMs live in $QVM_HOME (set QVM_HOME to change it). The password for the screen lock and the
+console is in $QVM_HOME/NAME/password; sudo in the VM needs no password.
+EOF
+}
+
+need_qemu() {
+  [[ -n $QEMU ]] && return 0
+  [[ $QVM_HOME != *,* ]] || die "QVM_HOME must not contain a comma, which QEMU reads as an option separator"
+  [[ $(uname -sm) == "Darwin arm64" ]] || die "qvm needs macOS on Apple Silicon"
+  QEMU=$(command -v qemu-system-aarch64) || die "qemu-system-aarch64 not found (brew install qemu)"
+  command -v qemu-img >/dev/null || die "qemu-img not found (brew install qemu)"
+  FW_DIR=$(dirname "$QEMU")/../share/qemu
+  [[ -r $FW_DIR/edk2-aarch64-code.fd && -r $FW_DIR/edk2-arm-vars.fd ]] ||
+    die "QEMU's UEFI firmware is missing from $FW_DIR (brew reinstall qemu)"
+}
+
+ensure_home() { mkdir -p "$QVM_HOME" && chmod 700 "$QVM_HOME"; }
+
+check_name() {
+  [[ ${1:-} =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] ||
+    die "invalid VM name '${1:-}' (lowercase letters, digits and hyphens, at most 31 characters)"
+}
+vmdir() { printf '%s/%s' "$QVM_HOME" "$1"; }
+need_vm() {
+  check_name "${1:-}"
+  [[ -f $(vmdir "$1")/disk.qcow2 ]] || die "no VM named '$1' (see: qvm ls)"
+}
+
+is_running() {
+  local f pid comm
+  f=$(vmdir "$1")/qemu.pid
+  [[ -f $f ]] || return 1
+  pid=$(<"$f")
+  comm=$(ps -p "$pid" -o comm= 2>/dev/null) || return 1
+  [[ $comm == *qemu-system* ]]
+}
+
+vm_net() {
+  local f
+  f=$(vmdir "$1")/net
+  if [[ -f $f ]]; then cat "$f"; else echo nat; fi
+}
+
+# Asks on a terminal; anywhere else only --yes allows the deletion.
+confirm() { # QUESTION YES(1|0)
+  local answer=""
+  if [[ $2 == 1 ]]; then return 0; fi
+  [[ -t 0 ]] || die "not deleting anything without --yes when stdin is not a terminal"
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || true
+  [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || die "nothing deleted"
+}
+
+# Serializes `qvm new` until its VM has started, so that two runs never pick the same ssh port or
+# download the image twice.
+take_lock() {
+  local lock=$QVM_HOME/.lock holder waited=0
+  until mkdir "$lock" 2>/dev/null; do
+    holder=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ -n $holder ]] && ! ps -p "$holder" >/dev/null 2>&1; then
+      rm -rf -- "$lock"
+      continue
+    fi
+    if ((waited == 0)); then say "Waiting for another 'qvm new' to start its VM ..."; fi
+    ((waited < 600)) || die "still locked after 10 minutes; remove $lock if no qvm is running"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  printf '%s\n' "$$" >"$lock/pid"
+  LOCK_HELD=1
+}
+
+release_lock() {
+  if ((LOCK_HELD)); then
+    rm -rf -- "$QVM_HOME/.lock"
+    LOCK_HELD=0
+  fi
+}
+
+# Sends one HMP command to the VM's monitor socket. QEMU keeps the connection open, so without -w
+# nc would wait until QEMU exits, and a guest that ignores system_powerdown would hang `qvm stop`.
+monitor() {
+  {
+    printf '%s\n' "$2"
+    sleep 0.5
+  } | nc -w 2 -U "$(vmdir "$1")/mon.sock" >/dev/null 2>&1 || true
+}
+
+vssh() {
+  local name=$1 dir
+  shift
+  dir=$(vmdir "$name")
+  ssh -F /dev/null -i "$KEY" -p "$(<"$dir/port")" \
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no \
+    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+    -o UserKnownHostsFile="$dir/known_hosts" -o StrictHostKeyChecking=accept-new \
+    -o ConnectTimeout=3 -o ServerAliveInterval=15 -o LogLevel="${SSH_LOGLEVEL:-ERROR}" \
+    "$VM_USER@127.0.0.1" "$@"
+}
+
+# The probe is quieted with LogLevel, not 2>/dev/null, which would also hide an interrupt's message.
+wait_ssh() {
+  local name=$1 deadline=$((SECONDS + $2)) SSH_LOGLEVEL=QUIET
+  until vssh "$name" true </dev/null; do
+    is_running "$name" || die "'$name' stopped while booting (see $(vmdir "$name")/console.log)"
+    ((SECONDS < deadline)) ||
+      die "no ssh connection to '$name' after $2 s (see $(vmdir "$name")/console.log; qvm rm $name)"
+    sleep 2
+  done
+}
+
+start_vm() { # NAME gui|headless [CLIPBOARD 1|0] [NET nat|offline]
+  local name=$1 mode=$2 clipboard=${3:-1} net=${4:-nat} dir restrict=""
+  need_qemu
+  dir=$(vmdir "$name")
+  # restrict=on cuts the VM off from the Mac and the network; the ssh forward keeps working.
+  if [[ $net == offline ]]; then restrict="restrict=on,"; fi
+  # The disk keeps a fixed PCI address and bootindex: otherwise a device that comes and goes moves
+  # it, and the firmware tries network boot first with long timeouts.
+  local args=(
+    -name "$name" -machine virt -accel hvf -cpu host
+    -smp "$(<"$dir/cpus")" -m "$(<"$dir/mem")"
+    -drive "if=pflash,format=raw,readonly=on,file=$FW_DIR/edk2-aarch64-code.fd"
+    -drive "if=pflash,format=raw,file=$dir/vars.fd"
+    -nic "user,model=virtio-net-pci,${restrict}hostfwd=tcp:127.0.0.1:$(<"$dir/port")-:22"
+    -device virtio-rng-pci,addr=0x2
+    -device virtio-gpu-pci,addr=0x3
+    -device qemu-xhci,addr=0x4 -device usb-kbd -device usb-tablet
+    -device virtio-serial-pci,addr=0x5
+    -drive "if=none,id=disk,format=qcow2,discard=unmap,file=$dir/disk.qcow2"
+    -device virtio-blk-pci,drive=disk,addr=0x6,bootindex=0
+    -monitor "unix:$dir/mon.sock,server=on,wait=off"
+    -serial "file:$dir/console.log"
+    -pidfile "$dir/qemu.pid"
+  )
+  # The seed ISO only exists until the first boot has finished (see cmd_new).
+  if [[ -f $dir/seed.iso ]]; then
+    args+=(
+      -drive "if=none,id=seed,format=raw,readonly=on,file=$dir/seed.iso"
+      -device virtio-blk-pci,drive=seed,addr=0x7
+    )
+  fi
+  # A shared clipboard lets programs in the VM read text copied on the Mac while the window is open.
+  if [[ $mode == gui && $clipboard == 1 ]]; then
+    args+=(
+      -chardev qemu-vdagent,id=vdagent,name=vdagent,clipboard=on,mouse=off
+      -device virtserialport,chardev=vdagent,name=com.redhat.spice.0
+    )
+  fi
+  printf '%s\n' "$mode" >"$dir/mode"
+  printf '%s\n' "$net" >"$dir/net"
+  rm -f "$dir/qemu.pid"
+  if [[ $mode == gui ]]; then
+    # Without zoom-to-fit: with it, a Retina window halves the guest resolution to 640x400.
+    nohup "$QEMU" "${args[@]}" -display cocoa >"$dir/qemu.log" 2>&1 &
+    disown
+    sleep 1
+    is_running "$name" || die "QEMU did not start: $(tail -n 3 "$dir/qemu.log")"
+  else
+    "$QEMU" "${args[@]}" -display none -daemonize >"$dir/qemu.log" 2>&1 ||
+      die "QEMU did not start: $(tail -n 3 "$dir/qemu.log")"
+  fi
+}
+
+stop_vm() {
+  local name=$1 t=0
+  is_running "$name" || return 0
+  monitor "$name" system_powerdown
+  while is_running "$name"; do
+    t=$((t + 1))
+    if ((t > 60)); then
+      say "'$name' did not shut down within 60 s; stopping it hard."
+      monitor "$name" quit
+      break
+    fi
+    sleep 1
+  done
+}
+
+free_port() {
+  local p=2201 used
+  used=$(cat "$QVM_HOME"/*/port 2>/dev/null || true)
+  while grep -qx "$p" <<<"$used" || nc -z 127.0.0.1 "$p" 2>/dev/null; do
+    p=$((p + 1))
+  done
+  printf '%s\n' "$p"
+}
+
+pull_base() {
+  local dir=$QVM_HOME/.base tmp want got final
+  ensure_home
+  mkdir -p "$dir"
+  tmp=$dir/download.part
+  say "Downloading $IMG_NAME (about 430 MB) ..."
+  curl -fL --proto =https --proto-redir =https --connect-timeout 30 --retry 2 --progress-bar \
+    -o "$tmp" "$IMG_URL/$IMG_NAME"
+  want=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 30 --max-time 60 \
+    "$IMG_URL/SHA512SUMS" | awk -v f="$IMG_NAME" '$2 == f {print $1}')
+  got=$(shasum -a 512 "$tmp" | awk '{print $1}')
+  if [[ -z $want || $want != "$got" ]]; then
+    rm -f "$tmp"
+    die "the downloaded image does not match Debian's SHA512SUMS"
+  fi
+  # The hash goes into the file name, so a later pull never replaces an image that VMs build on.
+  final=$dir/debian-13-${got:0:12}.qcow2
+  mv -f "$tmp" "$final"
+  chmod a-w "$final"
+  ln -sfn "$(basename "$final")" "$dir/current.qcow2"
+  say "Image verified against Debian's SHA512SUMS (${got:0:12})."
+}
+
+ensure_key() {
+  if [[ -f $KEY ]]; then
+    # cloud-init needs the public half; without it the new VM would accept no key at all.
+    [[ -f $KEY.pub ]] || ssh-keygen -y -f "$KEY" >"$KEY.pub"
+    return 0
+  fi
+  mkdir -p "$(dirname "$KEY")" && chmod 700 "$(dirname "$KEY")"
+  ssh-keygen -q -t ed25519 -N '' -C qvm -f "$KEY"
+}
+
+# Maps the Mac's active keyboard layout to an XKB layout for the desktop; US when unknown.
+default_keymap() {
+  local id
+  id=$(defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null || true)
+  case ${id#com.apple.keylayout.} in
+    Norwegian*) echo no ;;
+    Swedish*) echo se ;;
+    Danish*) echo dk ;;
+    Finnish*) echo "fi" ;;
+    German*) echo de ;;
+    British*) echo gb ;;
+    French*) echo fr ;;
+    Spanish*) echo es ;;
+    Italian*) echo it ;;
+    Dutch*) echo nl ;;
+    *) echo us ;;
+  esac
+}
+
+write_seed() { # NAME cli|desktop KEYMAP
+  local name=$1 kind=$2 keymap=$3 dir seed
+  dir=$(vmdir "$name")
+  seed=$dir/seed.d # in the private VM directory, since user-data holds the password
+  mkdir "$seed"
+  printf 'instance-id: %s\nlocal-hostname: %s\n' "$name-$(date +%s)" "$name" >"$seed/meta-data"
+  cat >"$seed/user-data" <<EOF
+#cloud-config
+hostname: $name
+manage_etc_hosts: true
+timezone: $(readlink /etc/localtime | sed 's|.*/zoneinfo/||')
+users:
+  - name: $VM_USER
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: false
+    plain_text_passwd: "$(<"$dir/password")"
+    ssh_authorized_keys: ["$(<"$KEY.pub")"]
+ssh_pwauth: false
+EOF
+  if [[ $kind == desktop ]]; then
+    cat >>"$seed/user-data" <<EOF
+packages: [xorg, xfce4, xfce4-terminal, lightdm, firefox-esr, spice-vdagent]
+write_files:
+  - path: /etc/lightdm/lightdm.conf.d/50-qvm.conf
+    content: |
+      [Seat:*]
+      autologin-user=$VM_USER
+      autologin-session=xfce
+  - path: /etc/default/keyboard
+    defer: true
+    content: |
+      XKBMODEL="pc105"
+      XKBLAYOUT="$keymap"
+      XKBVARIANT=""
+      XKBOPTIONS=""
+      BACKSPACE="guess"
+runcmd:
+  # The default panel right away, without XFCE's question at the first login.
+  - runuser -u $VM_USER -- mkdir -p /home/$VM_USER/.config/xfce4/xfconf/xfce-perchannel-xml
+  - runuser -u $VM_USER -- cp /etc/xdg/xfce4/panel/default.xml /home/$VM_USER/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+EOF
+  fi
+  hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$dir/seed.iso" "$seed"
+  rm -rf "$seed"
+}
+
+# A failure before the first boot leaves nothing worth keeping; after it, the VM stays for inspection.
+cleanup_new() {
+  release_lock
+  if [[ -n $CREATING && $BOOTED == 0 ]]; then rm -rf -- "$(vmdir "$CREATING")"; fi
+}
+
+abort_new() {
+  if [[ -n $CREATING ]]; then
+    if is_running "$CREATING"; then
+      monitor "$CREATING" quit
+      sleep 1
+    fi
+    rm -rf -- "$(vmdir "$CREATING")"
+    say "Interrupted; deleted the half-created '$CREATING'."
+    CREATING=""
+  fi
+  exit "$1"
+}
+
+cmd_new() {
+  local name="" kind=cli cpus="" mem="" disk="" keymap="" dir rc=0
+  while (($#)); do
+    case $1 in
+      --desktop) kind=desktop ;;
+      --cpus | --mem | --disk | --keymap)
+        (($# >= 2)) || die "$1 needs a value"
+        case $1 in
+          --cpus) cpus=$2 ;;
+          --mem) mem=$2 ;;
+          --disk) disk=$2 ;;
+          --keymap) keymap=$2 ;;
+        esac
+        shift
+        ;;
+      -*) die "unknown option: $1" ;;
+      *)
+        [[ -z $name ]] || die "give only one name"
+        name=$1
+        ;;
+    esac
+    shift
+  done
+  check_name "$name"
+  dir=$(vmdir "$name")
+  [[ ! -e $dir ]] || die "'$name' already exists"
+  if [[ $kind == desktop ]]; then
+    : "${cpus:=4}" "${mem:=6G}" "${disk:=30G}"
+  else
+    : "${cpus:=4}" "${mem:=4G}" "${disk:=20G}"
+  fi
+  [[ $cpus =~ ^[1-9][0-9]?$ ]] || die "--cpus wants a number such as 4"
+  [[ $mem =~ ^[1-9][0-9]*[MG]$ ]] || die "--mem wants a size such as 4G or 4096M"
+  # The Debian image alone is 3G; a smaller disk would cut off the end of its partitions.
+  [[ $disk =~ ^([4-9]|[1-9][0-9]+)G$|^[1-9][0-9]*T$ ]] || die "--disk wants a size of at least 4G, such as 20G"
+  [[ -z $keymap || $keymap =~ ^[a-z]{2,8}$ ]] || die "--keymap wants an XKB layout such as no or us"
+  [[ $VM_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+    die "your user name '$VM_USER' is not a valid Linux user name for the VM"
+  need_qemu
+  : "${keymap:=$(default_keymap)}"
+
+  ensure_home
+  trap cleanup_new EXIT
+  trap 'abort_new 130' INT
+  trap 'abort_new 143' TERM
+  take_lock
+  ensure_key
+  [[ -e $QVM_HOME/.base/current.qcow2 ]] || pull_base
+  # mkdir is the atomic check, so a parallel `qvm new` with the same name never gets this directory.
+  mkdir -m 700 "$dir" || die "'$name' already exists or cannot be created"
+  CREATING=$name
+  qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath "$QVM_HOME/.base/current.qcow2")" \
+    "$dir/disk.qcow2" "$disk"
+  cp -c "$FW_DIR/edk2-arm-vars.fd" "$dir/vars.fd" 2>/dev/null ||
+    cp "$FW_DIR/edk2-arm-vars.fd" "$dir/vars.fd"
+  printf '%s\n' "$kind" >"$dir/kind"
+  printf '%s\n' "$cpus" >"$dir/cpus"
+  printf '%s\n' "$mem" >"$dir/mem"
+  free_port >"$dir/port"
+  (
+    umask 077
+    openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-16 >"$dir/password"
+  )
+  write_seed "$name" "$kind" "$keymap"
+
+  say "First boot of '$name' ($kind: $cpus CPUs, $mem RAM, $disk disk) ..."
+  start_vm "$name" headless 1 nat
+  BOOTED=1
+  release_lock
+  wait_ssh "$name" 300
+  [[ $kind == cli ]] || say "Installing XFCE and Firefox in the VM; this takes a few minutes ..."
+  vssh "$name" cloud-init status --wait >/dev/null || rc=$?
+  if ((rc != 0 && rc != 2)); then
+    vssh "$name" cloud-init status --long >&2 || true
+    die "cloud-init failed in '$name', which is still running: qvm cli $name (or qvm rm $name)"
+  fi
+  vssh "$name" 'sudo apt-get clean && sudo touch /etc/cloud/cloud-init.disabled'
+  stop_vm "$name"
+  rm -f "$dir/seed.iso" # it holds the password in clear text
+  CREATING=""
+  say "Ready. Start it with:  qvm cli $name   or   qvm gui $name"
+}
+
+cmd_cli() {
+  local net=nat name
+  while [[ ${1:-} == -* ]]; do
+    case $1 in
+      --offline) net=offline ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+  name=${1:-}
+  need_vm "$name"
+  shift
+  if is_running "$name"; then
+    if [[ $net == offline && $(vm_net "$name") != offline ]]; then
+      die "'$name' is running with network access; stop it first: qvm stop $name"
+    fi
+  else
+    if [[ $net == offline ]]; then say "Starting '$name' without network ..."; else say "Starting '$name' ..."; fi
+    start_vm "$name" headless 1 "$net"
+  fi
+  wait_ssh "$name" 120
+  vssh "$name" "$@"
+}
+
+cmd_gui() {
+  local name="" clipboard=1 net=nat
+  while (($#)); do
+    case $1 in
+      --no-clipboard) clipboard=0 ;;
+      --offline) net=offline ;;
+      -*) die "unknown option: $1" ;;
+      *)
+        [[ -z $name ]] || die "give only one name"
+        name=$1
+        ;;
+    esac
+    shift
+  done
+  need_vm "$name"
+  if is_running "$name"; then
+    if [[ $(<"$(vmdir "$name")/mode") == gui ]]; then die "'$name' already has a window open"; fi
+    die "'$name' is already running without a window; stop it first: qvm stop $name"
+  fi
+  start_vm "$name" gui "$clipboard" "$net"
+  if [[ $net == offline ]]; then
+    say "Opening a window for '$name' without network. Shut it down inside the VM or with: qvm stop $name"
+  else
+    say "Opening a window for '$name'. Shut it down inside the VM or with: qvm stop $name"
+  fi
+}
+
+cmd_stop() {
+  local name=${1:-}
+  need_vm "$name"
+  if ! is_running "$name"; then
+    say "'$name' is not running."
+    return 0
+  fi
+  stop_vm "$name"
+  say "'$name' has shut down."
+}
+
+# Also removes a half-created VM, which has no disk yet.
+cmd_rm() {
+  local name="" yes=0 dir
+  while (($#)); do
+    case $1 in
+      -y | --yes) yes=1 ;;
+      -*) die "unknown option: $1" ;;
+      *)
+        [[ -z $name ]] || die "give only one name"
+        name=$1
+        ;;
+    esac
+    shift
+  done
+  check_name "$name"
+  dir=$(vmdir "$name")
+  [[ -d $dir ]] || die "no VM named '$name' (see: qvm ls)"
+  confirm "Delete the VM '$name' and its disk?" "$yes"
+  if is_running "$name"; then
+    monitor "$name" quit
+    sleep 1
+  fi
+  rm -rf -- "$dir"
+  say "Deleted '$name'."
+}
+
+# Deletes the Debian images in .base that are neither current nor the base of an existing VM.
+cmd_prune() {
+  local yes=0 base cur d img info used="" doomed=()
+  while (($#)); do
+    case $1 in
+      -y | --yes) yes=1 ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+  base=$QVM_HOME/.base
+  if [[ ! -d $base ]]; then
+    say "No Debian images yet."
+    return 0
+  fi
+  need_qemu
+  cur=$(realpath "$base/current.qcow2" 2>/dev/null || true)
+  for d in "$QVM_HOME"/*/; do
+    [[ -f $d/disk.qcow2 ]] || continue
+    info=$(qemu-img info -U --output=json "$d/disk.qcow2")
+    [[ $info == *'"backing-filename"'* ]] || continue # a disk without a base image
+    img=$(sed -n 's/^ *"full-backing-filename": "\(.*\)",\{0,1\}$/\1/p' <<<"$info")
+    # A base that does not resolve must never look unused: deleting it would destroy the VM.
+    img=$(realpath "$img" 2>/dev/null) ||
+      die "cannot tell which image $(basename "$d") is based on; nothing was deleted"
+    used+=$img$'\n'
+  done
+  rm -f "$base/download.part"
+  for img in "$base"/debian-13-*.qcow2; do
+    [[ -f $img ]] || continue
+    img=$(realpath "$img")
+    if [[ $img == "$cur" ]] || grep -qxF -- "$img" <<<"$used"; then continue; fi
+    doomed+=("$img")
+  done
+  if ((${#doomed[@]} == 0)); then
+    say "Nothing to prune: every image is current or the base of a VM."
+    return 0
+  fi
+  for img in "${doomed[@]}"; do say "  $(basename "$img") ($(du -h "$img" | cut -f1))"; done
+  confirm "Delete these ${#doomed[@]} Debian images that no VM uses?" "$yes"
+  rm -f -- "${doomed[@]}"
+  say "Deleted ${#doomed[@]} images."
+}
+
+cmd_ls() {
+  local d name state
+  printf '%-16s %-8s %-28s %-6s %s\n' NAME TYPE STATUS PORT DISK
+  for d in "$QVM_HOME"/*/; do
+    [[ -d $d ]] || continue
+    name=$(basename "$d")
+    if [[ ! -f $d/disk.qcow2 ]]; then
+      printf '%-16s %-8s %-28s %-6s %s\n' "$name" - incomplete - -
+      continue
+    fi
+    state=stopped
+    if is_running "$name"; then
+      state="running ($(<"$d/mode")"
+      if [[ $(vm_net "$name") == offline ]]; then state+=", offline"; fi
+      state+=")"
+    fi
+    printf '%-16s %-8s %-28s %-6s %s\n' "$name" "$(<"$d/kind")" "$state" "$(<"$d/port")" \
+      "$(du -h "$d/disk.qcow2" | cut -f1)"
+  done
+}
+
+case ${1:-ls} in
+  new) shift && cmd_new "$@" ;;
+  cli | ssh) shift && cmd_cli "$@" ;;
+  gui) shift && cmd_gui "$@" ;;
+  stop) shift && cmd_stop "$@" ;;
+  rm) shift && cmd_rm "$@" ;;
+  ls) cmd_ls ;;
+  pull) pull_base ;;
+  prune) shift && cmd_prune "$@" ;;
+  --version | version) printf 'qvm %s\n' "$VERSION" ;;
+  -h | --help | help) usage ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

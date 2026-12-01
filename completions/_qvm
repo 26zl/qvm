@@ -1,0 +1,73 @@
+#compdef qvm
+
+_qvm_vms() {
+  local -a vms
+  vms=(${(f)"$(qvm ls 2>/dev/null | awk 'NR > 1 {print $1}')"})
+  _describe -t vms 'VM' vms
+}
+
+_qvm() {
+  local -a commands
+  commands=(
+    'new:create a VM'
+    'cli:start without a window and connect with ssh'
+    'gui:start with the desktop in a window'
+    'stop:shut a VM down cleanly'
+    'rm:delete a VM'
+    'ls:list the VMs'
+    'pull:fetch the newest Debian image'
+    'prune:delete Debian images that no VM uses'
+    'version:print the version'
+    'help:show the help'
+  )
+
+  local curcontext=$curcontext state line
+  _arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(- *)--version[show the version]' \
+    '1: :->command' \
+    '*:: :->arguments'
+
+  case $state in
+    command)
+      _describe -t commands 'qvm command' commands
+      ;;
+    arguments)
+      case $words[1] in
+        new)
+          _arguments \
+            '--desktop[XFCE desktop with Firefox]' \
+            '--cpus[number of CPUs]:count:' \
+            '--mem[memory, such as 4G]:size:' \
+            '--disk[largest disk size, such as 20G]:size:' \
+            '--keymap[XKB keyboard layout for the desktop]:layout:(us no se dk fi de gb fr es it nl)' \
+            '1:name:'
+          ;;
+        cli|ssh)
+          _arguments \
+            '--offline[start without network access]' \
+            '1:VM:_qvm_vms'
+          ;;
+        gui)
+          _arguments \
+            '--offline[start without network access]' \
+            '--no-clipboard[do not share the clipboard with the Mac]' \
+            '1:VM:_qvm_vms'
+          ;;
+        rm)
+          _arguments \
+            '(-y --yes)'{-y,--yes}'[delete without asking]' \
+            '1:VM:_qvm_vms'
+          ;;
+        prune)
+          _arguments '(-y --yes)'{-y,--yes}'[delete without asking]'
+          ;;
+        stop)
+          _arguments '1:VM:_qvm_vms'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_qvm "$@"
