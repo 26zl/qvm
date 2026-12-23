@@ -11,6 +11,7 @@ KEY=$QVM_HOME/.ssh/id_ed25519
 VM_USER=$(id -un)
 QEMU=""
 FW_DIR=""
+VARS_TEMPLATE=""
 CREATING="" # the VM `qvm new` is creating; deleted again if that is interrupted
 BOOTED=0
 LOCK_HELD=0
@@ -53,7 +54,13 @@ need_qemu() {
   QEMU=$(command -v qemu-system-aarch64) || die "qemu-system-aarch64 not found (brew install qemu)"
   command -v qemu-img >/dev/null || die "qemu-img not found (brew install qemu)"
   FW_DIR=$(dirname "$QEMU")/../share/qemu
-  [[ -r $FW_DIR/edk2-aarch64-code.fd && -r $FW_DIR/edk2-arm-vars.fd ]] ||
+  # QEMU 11.2 renamed the UEFI variable store template from edk2-arm-vars.fd.
+  if [[ -r $FW_DIR/edk2-aarch64-vars.fd ]]; then
+    VARS_TEMPLATE=$FW_DIR/edk2-aarch64-vars.fd
+  else
+    VARS_TEMPLATE=$FW_DIR/edk2-arm-vars.fd
+  fi
+  [[ -r $FW_DIR/edk2-aarch64-code.fd && -r $VARS_TEMPLATE ]] ||
     die "QEMU's UEFI firmware is missing from $FW_DIR (brew reinstall qemu)"
 }
 
@@ -69,13 +76,16 @@ need_vm() {
   [[ -f $(vmdir "$1")/disk.qcow2 ]] || die "no VM named '$1' (see: qvm ls)"
 }
 
+# The pid file survives a crashed QEMU, and the pid may then belong to another program or to another
+# VM's QEMU, so the process must also be started with this VM's -name.
 is_running() {
-  local f pid comm
+  local f pid cmd
   f=$(vmdir "$1")/qemu.pid
   [[ -f $f ]] || return 1
   pid=$(<"$f")
-  comm=$(ps -p "$pid" -o comm= 2>/dev/null) || return 1
-  [[ $comm == *qemu-system* ]]
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  cmd=$(ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
+  [[ $cmd == *qemu-system* && $cmd == *" -name $1 "* ]]
 }
 
 vm_net() {
@@ -115,6 +125,7 @@ take_lock() {
 
 release_lock() {
   if ((LOCK_HELD)); then
+    rm -f "$QVM_HOME/.base/download.part"
     rm -rf -- "$QVM_HOME/.lock"
     LOCK_HELD=0
   fi
@@ -130,13 +141,15 @@ monitor() {
 }
 
 vssh() {
-  local name=$1 dir
+  local name=$1 dir known_hosts
   shift
   dir=$(vmdir "$name")
+  # ssh expands % in file names; %% keeps a QVM_HOME that contains one literal.
+  known_hosts=${dir//\%/%%}/known_hosts
   ssh -F /dev/null -i "$KEY" -p "$(<"$dir/port")" \
     -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-    -o UserKnownHostsFile="$dir/known_hosts" -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$known_hosts" -o StrictHostKeyChecking=accept-new \
     -o ConnectTimeout=3 -o ServerAliveInterval=15 -o LogLevel="${SSH_LOGLEVEL:-ERROR}" \
     "$VM_USER@127.0.0.1" "$@"
 }
@@ -153,7 +166,7 @@ wait_ssh() {
 }
 
 start_vm() { # NAME gui|headless [CLIPBOARD 1|0] [NET nat|offline]
-  local name=$1 mode=$2 clipboard=${3:-1} net=${4:-nat} dir restrict=""
+  local name=$1 mode=$2 clipboard=${3:-1} net=${4:-nat} dir restrict="" qpid tries=0
   need_qemu
   dir=$(vmdir "$name")
   # restrict=on cuts the VM off from the Mac and the network; the ssh forward keeps working.
@@ -196,8 +209,13 @@ start_vm() { # NAME gui|headless [CLIPBOARD 1|0] [NET nat|offline]
   if [[ $mode == gui ]]; then
     # Without zoom-to-fit: with it, a Retina window halves the guest resolution to 640x400.
     nohup "$QEMU" "${args[@]}" -display cocoa >"$dir/qemu.log" 2>&1 &
+    qpid=$!
     disown
-    sleep 1
+    # QEMU writes the pid file a moment after it starts; give a slow start up to 10 s.
+    until is_running "$name" || ! kill -0 "$qpid" 2>/dev/null || ((tries >= 20)); do
+      sleep 0.5
+      tries=$((tries + 1))
+    done
     is_running "$name" || die "QEMU did not start: $(tail -n 3 "$dir/qemu.log")"
   else
     "$QEMU" "${args[@]}" -display none -daemonize >"$dir/qemu.log" 2>&1 ||
@@ -213,11 +231,26 @@ stop_vm() {
     t=$((t + 1))
     if ((t > 60)); then
       say "'$name' did not shut down within 60 s; stopping it hard."
-      monitor "$name" quit
+      quit_vm "$name" || die "could not stop '$name'"
       break
     fi
     sleep 1
   done
+}
+
+# Quits QEMU through its monitor; if that does not work, sends SIGTERM to the verified QEMU process.
+quit_vm() {
+  local name=$1 i
+  is_running "$name" || return 0
+  monitor "$name" quit
+  for i in 1 2 3 4 5 6; do
+    is_running "$name" || return 0
+    if ((i == 4)); then
+      kill "$(<"$(vmdir "$name")/qemu.pid")" 2>/dev/null || true
+    fi
+    sleep 1
+  done
+  ! is_running "$name"
 }
 
 free_port() {
@@ -230,19 +263,19 @@ free_port() {
 }
 
 pull_base() {
-  local dir=$QVM_HOME/.base tmp want got final
+  local dir=$QVM_HOME/.base tmp sums want got final
   ensure_home
   mkdir -p "$dir"
   tmp=$dir/download.part
   say "Downloading $IMG_NAME (about 430 MB) ..."
   curl -fL --proto =https --proto-redir =https --connect-timeout 30 --retry 2 --progress-bar \
-    -o "$tmp" "$IMG_URL/$IMG_NAME"
-  want=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 30 --max-time 60 \
-    "$IMG_URL/SHA512SUMS" | awk -v f="$IMG_NAME" '$2 == f {print $1}')
+    -o "$tmp" "$IMG_URL/$IMG_NAME" || die "could not download $IMG_URL/$IMG_NAME"
+  sums=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 30 --max-time 60 \
+    "$IMG_URL/SHA512SUMS") || die "could not download Debian's SHA512SUMS"
+  want=$(awk -v f="$IMG_NAME" '$2 == f {print $1}' <<<"$sums")
   got=$(shasum -a 512 "$tmp" | awk '{print $1}')
   if [[ -z $want || $want != "$got" ]]; then
-    rm -f "$tmp"
-    die "the downloaded image does not match Debian's SHA512SUMS"
+    die "the downloaded image does not match Debian's SHA512SUMS (a new image may have been published meanwhile; try again)"
   fi
   # The hash goes into the file name, so a later pull never replaces an image that VMs build on.
   final=$dir/debian-13-${got:0:12}.qcow2
@@ -282,16 +315,18 @@ default_keymap() {
 }
 
 write_seed() { # NAME cli|desktop KEYMAP
-  local name=$1 kind=$2 keymap=$3 dir seed
+  local name=$1 kind=$2 keymap=$3 dir seed tz
   dir=$(vmdir "$name")
   seed=$dir/seed.d # in the private VM directory, since user-data holds the password
+  tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||' || true)
+  [[ $tz =~ ^[A-Za-z0-9_+/-]+$ ]] || tz=UTC
   mkdir "$seed"
   printf 'instance-id: %s\nlocal-hostname: %s\n' "$name-$(date +%s)" "$name" >"$seed/meta-data"
   cat >"$seed/user-data" <<EOF
 #cloud-config
 hostname: $name
 manage_etc_hosts: true
-timezone: $(readlink /etc/localtime | sed 's|.*/zoneinfo/||')
+timezone: $tz
 users:
   - name: $VM_USER
     groups: [sudo]
@@ -329,6 +364,15 @@ EOF
   rm -rf "$seed"
 }
 
+cmd_pull() {
+  ensure_home
+  trap release_lock EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  take_lock
+  pull_base
+}
+
 # A failure before the first boot leaves nothing worth keeping; after it, the VM stays for inspection.
 cleanup_new() {
   release_lock
@@ -337,10 +381,7 @@ cleanup_new() {
 
 abort_new() {
   if [[ -n $CREATING ]]; then
-    if is_running "$CREATING"; then
-      monitor "$CREATING" quit
-      sleep 1
-    fi
+    quit_vm "$CREATING" || true
     rm -rf -- "$(vmdir "$CREATING")"
     say "Interrupted; deleted the half-created '$CREATING'."
     CREATING=""
@@ -401,8 +442,8 @@ cmd_new() {
   CREATING=$name
   qemu-img create -q -f qcow2 -F qcow2 -b "$(realpath "$QVM_HOME/.base/current.qcow2")" \
     "$dir/disk.qcow2" "$disk"
-  cp -c "$FW_DIR/edk2-arm-vars.fd" "$dir/vars.fd" 2>/dev/null ||
-    cp "$FW_DIR/edk2-arm-vars.fd" "$dir/vars.fd"
+  cp -c "$VARS_TEMPLATE" "$dir/vars.fd" 2>/dev/null ||
+    cp "$VARS_TEMPLATE" "$dir/vars.fd"
   printf '%s\n' "$kind" >"$dir/kind"
   printf '%s\n' "$cpus" >"$dir/cpus"
   printf '%s\n' "$mem" >"$dir/mem"
@@ -511,10 +552,7 @@ cmd_rm() {
   dir=$(vmdir "$name")
   [[ -d $dir ]] || die "no VM named '$name' (see: qvm ls)"
   confirm "Delete the VM '$name' and its disk?" "$yes"
-  if is_running "$name"; then
-    monitor "$name" quit
-    sleep 1
-  fi
+  quit_vm "$name" || die "'$name' is still running and could not be stopped; nothing deleted"
   rm -rf -- "$dir"
   say "Deleted '$name'."
 }
@@ -575,11 +613,10 @@ cmd_ls() {
     fi
     state=stopped
     if is_running "$name"; then
-      state="running ($(<"$d/mode")"
-      if [[ $(vm_net "$name") == offline ]]; then state+=", offline"; fi
-      state+=")"
+      state="running ($(cat "$d/mode" 2>/dev/null || echo ?))"
+      if [[ $(vm_net "$name") == offline ]]; then state="${state%)}, offline)"; fi
     fi
-    printf '%-16s %-8s %-28s %-6s %s\n' "$name" "$(<"$d/kind")" "$state" "$(<"$d/port")" \
+    printf '%-16s %-8s %-28s %-6s %s\n' "$name" "$(cat "$d/kind" 2>/dev/null || echo -)" "$state" "$(cat "$d/port" 2>/dev/null || echo -)" \
       "$(du -h "$d/disk.qcow2" | cut -f1)"
   done
 }
@@ -591,7 +628,7 @@ case ${1:-ls} in
   stop) shift && cmd_stop "$@" ;;
   rm) shift && cmd_rm "$@" ;;
   ls) cmd_ls ;;
-  pull) pull_base ;;
+  pull) cmd_pull ;;
   prune) shift && cmd_prune "$@" ;;
   --version | version) printf 'qvm %s\n' "$VERSION" ;;
   -h | --help | help) usage ;;
