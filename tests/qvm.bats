@@ -191,3 +191,118 @@ on_apple_silicon_with_qemu() {
   [[ $output == *"needs macOS on Apple Silicon"* ]] || false
   [ ! -e "$QVM_HOME" ]
 }
+
+# A curl that serves a fixed image and SHA512SUMS; ARGV is logged so tests can see what was fetched.
+fake_curl() { # SUMS_HASH
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/curl" <<EOS
+#!/bin/bash
+out=""
+url=""
+while (( \$# )); do
+  case \$1 in
+    -o) out=\$2; shift ;;
+    https://*) url=\$1 ;;
+  esac
+  shift
+done
+case \$url in
+  */SHA512SUMS) printf '%s  debian-13-generic-arm64.qcow2\n' "$1" ;;
+  *) printf 'image bytes' >"\$out" ;;
+esac
+EOS
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+}
+
+@test "pull keeps an image that matches SHA512SUMS and points current at it" {
+  sum=$(printf 'image bytes' | shasum -a 512 | awk '{print $1}')
+  fake_curl "$sum"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" "$QVM" pull
+  [ "$status" -eq 0 ]
+  [ -f "$QVM_HOME/.base/debian-13-${sum:0:12}.qcow2" ]
+  [ "$(readlink "$QVM_HOME/.base/current.qcow2")" = "debian-13-${sum:0:12}.qcow2" ]
+  [ ! -e "$QVM_HOME/.base/download.part" ]
+  [ ! -e "$QVM_HOME/.lock" ]
+}
+
+@test "pull rejects an image that does not match SHA512SUMS and leaves nothing behind" {
+  fake_curl "$(printf '0%.0s' {1..128})"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" "$QVM" pull
+  [ "$status" -eq 1 ]
+  [[ $output == *"does not match"* ]] || false
+  [ -z "$(ls -A "$QVM_HOME/.base")" ]
+  [ ! -e "$QVM_HOME/.lock" ]
+}
+
+@test "pull clears a stale lock left by a dead qvm" {
+  mkdir -p "$QVM_HOME/.lock"
+  echo 999999 >"$QVM_HOME/.lock/pid" # no such process: a stale lock is cleared
+  sum=$(printf 'image bytes' | shasum -a 512 | awk '{print $1}')
+  fake_curl "$sum"
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" "$QVM" pull
+  [ "$status" -eq 0 ]
+  [ ! -e "$QVM_HOME/.lock" ]
+}
+
+@test "ls does not take another VM's QEMU with a recycled pid for this VM" {
+  mkdir -p "$QVM_HOME/box" "$QVM_HOME/other"
+  for v in box other; do
+    : >"$QVM_HOME/$v/disk.qcow2"
+    echo cli >"$QVM_HOME/$v/kind"
+    echo 2201 >"$QVM_HOME/$v/port"
+    echo headless >"$QVM_HOME/$v/mode"
+  done
+  (exec -a "qemu-system-aarch64 -name other -machine virt" sleep 30) &
+  qpid=$!
+  echo "$qpid" >"$QVM_HOME/box/qemu.pid"
+  echo "$qpid" >"$QVM_HOME/other/qemu.pid"
+  sleep 0.3
+  run "$QVM" ls
+  kill "$qpid"
+  [ "$status" -eq 0 ]
+  [[ $output == *"box "*stopped* ]] || false
+  [[ $output == *"other "*running* ]] || false
+}
+
+@test "ls copes with a VM directory that lacks its metadata files" {
+  mkdir -p "$QVM_HOME/box"
+  : >"$QVM_HOME/box/disk.qcow2"
+  run "$QVM" ls
+  [ "$status" -eq 0 ]
+  [[ ${lines[1]} =~ ^box\ +-\ +stopped ]] || false
+}
+
+@test "UEFI firmware is found under both QEMU's old and new vars file name" {
+  if ! [[ $(uname -sm) == "Darwin arm64" ]]; then skip "needs the Apple Silicon check to pass"; fi
+  for vars in edk2-arm-vars.fd edk2-aarch64-vars.fd; do
+    rm -rf "$BATS_TEST_TMPDIR/fw"
+    mkdir -p "$BATS_TEST_TMPDIR/fw/bin" "$BATS_TEST_TMPDIR/fw/share/qemu" "$QVM_HOME/.base"
+    printf '#!/bin/sh\nexit 0\n' >"$BATS_TEST_TMPDIR/fw/bin/qemu-system-aarch64"
+    cp "$BATS_TEST_TMPDIR/fw/bin/qemu-system-aarch64" "$BATS_TEST_TMPDIR/fw/bin/qemu-img"
+    chmod +x "$BATS_TEST_TMPDIR/fw/bin/"*
+    : >"$BATS_TEST_TMPDIR/fw/share/qemu/edk2-aarch64-code.fd"
+    : >"$BATS_TEST_TMPDIR/fw/share/qemu/$vars"
+    run env PATH="$BATS_TEST_TMPDIR/fw/bin:/usr/bin:/bin" "$QVM" prune --yes
+    [ "$status" -eq 0 ]
+    [[ $output == *"Nothing to prune"* ]] || false
+  done
+  rm "$BATS_TEST_TMPDIR/fw/share/qemu/$vars"
+  run env PATH="$BATS_TEST_TMPDIR/fw/bin:/usr/bin:/bin" "$QVM" prune --yes
+  [ "$status" -eq 1 ]
+  [[ $output == *"UEFI firmware is missing"* ]] || false
+}
+
+@test "rm stops a QEMU that ignores its monitor before deleting the VM" {
+  mkdir -p "$QVM_HOME/box"
+  : >"$QVM_HOME/box/disk.qcow2"
+  (exec -a "qemu-system-aarch64 -name box -machine virt" sleep 60) &
+  qpid=$!
+  echo "$qpid" >"$QVM_HOME/box/qemu.pid"
+  sleep 0.3
+  run "$QVM" rm --yes box
+  kill "$qpid" 2>/dev/null || true
+  [ "$status" -eq 0 ]
+  [ ! -e "$QVM_HOME/box" ]
+  run kill -0 "$qpid"
+  [ "$status" -ne 0 ]
+}
